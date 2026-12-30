@@ -62,6 +62,8 @@ input{flex:1;width:100%;accent-color:var(--green)}
 #player #chapters{min-width:0;max-width:196px;flex:1}
 #player #rate{flex:none}
 #auto{white-space:nowrap}
+#speedHint{position:absolute;right:12px;bottom:calc(100% + 6px);max-width:calc(100% - 24px);background:#173f39;color:white;padding:7px 12px;border-radius:10px;font-size:13px;pointer-events:none}
+#speedHint:empty{display:none}
 #auto[aria-pressed=true]{background:var(--ink);color:white}
 .transport{justify-content:center;gap:14px}
 .transport button{display:grid;place-items:center;padding:0;border-radius:50%;touch-action:manipulation}
@@ -1272,7 +1274,7 @@ body:not(.library) #toFilters,body:not(.library) #favorites,.library #top{displa
 <div id="intro"></div>
 <nav id="caseTools" hidden aria-label="探偵の道具"></nav>
 <details><summary>読み方とレベルの目安</summary>
-単語を押すと意味と例文が開きます。点線は熟語やよく使う組み合わせです。音声の再生中は読み上げている部分を追い、音声なしの「自動送り」では1分間の語数（WPM）に合わせて進みます。バーを左右にドラッグして離すと再生位置が変わります。バーを押して時刻を確認し、「移動」を押す方法もあります。<br>
+単語を押すと意味と例文が開きます。点線は熟語やよく使う組み合わせです。音声の再生中は読み上げている部分を追い、音声なしの「自動送り」では1分間の語数（WPM）に合わせて進みます。途中で100 WPMから120 WPMに変えると、同じ語数を1.2倍の速さで読めます。音声の速度は再生ボタン横の倍率で調整できます。バーを左右にドラッグして離すと再生位置が変わります。バーを押して時刻を確認し、「移動」を押す方法もあります。<br>
 おもてなし英会話、旅先の英会話、仕事の英会話、友達との英会話、推理小説、日本の暮らし、テクノロジーをA1からC1まで用意しています。語彙や文の長さ、会話で必要なやりとりから難易度を決めました。
 <a href="https://rm.coe.int/16809ea0d4#page=59" target="_blank" rel="noopener">欧州評議会の読解指標</a>を参考にした編集上の目安です。</details>
 <details><summary>この本の注目表現</summary><div id="highlights"></div></details>
@@ -1296,8 +1298,8 @@ body:not(.library) #toFilters,body:not(.library) #favorites,.library #top{displa
 <button id="play" class="primary" aria-label="再生"><svg viewBox="0 0 28 28" aria-hidden="true"><path class="playShape" d="M6 4Q6 1 9 2.7L25 12q3 2 0 4L9 25.3Q6 27 6 24Z"/><path class="pauseShape" d="M5 3h7v22H5zm11 0h7v22h-7z"/></svg></button>
 <button id="forward" class="skip" aria-label="10秒進む"><svg viewBox="0 0 32 32" aria-hidden="true"><path d="M16 5a12 12 0 1 0 10.5 6.2M16 1l4 4-4 4" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><text x="16" y="21" text-anchor="middle">10</text></svg></button>
 </div>
-<div class="settings"><button id="auto" class="edge" aria-pressed="false">自動送り</button>
-<select id="wpm" aria-label="毎分の語数"><option>60 WPM</option><option>80 WPM</option><option selected>100 WPM</option><option>120 WPM</option><option>150 WPM</option><option>180 WPM</option></select></div>
+<div class="settings"><span id="speedHint" role="status"></span><button id="auto" class="edge" aria-pressed="false">自動送り</button>
+<select id="wpm" aria-label="自動送りの速度（毎分の語数）" title="音声なしの自動送り速度。120 WPMは1分間に120語です。"><option>60 WPM</option><option>80 WPM</option><option selected>100 WPM</option><option>120 WPM</option><option>150 WPM</option><option>180 WPM</option></select></div>
 </div></div></footer>
 <dialog><button id="close" aria-label="閉じる">×</button><div id="panel"></div></dialog>
 <audio></audio>
@@ -2042,6 +2044,8 @@ function selectBook(i,fromHistory=false){
   book=i;
   lesson=lessons[books[i].file];
   rows=books[i].rows;
+  wordStarts=[0];
+  for(const [,text] of rows)wordStarts.push(wordStarts.at(-1)+Math.max(1,text.match(tokens)?.length??0));
   active=-1;
   audio.src='reading-audio/'+books[i].file+'.mp3';
   audio.defaultPlaybackRate=parseFloat(id('rate').value);
@@ -2139,48 +2143,138 @@ function seek(t,follow=true){
   dismissSeek();
   t=Math.min(600,Math.max(0,t));
   if(caseActive)allowChapterAt(t);
-  if(auto)cursor=t;
+  if(auto)setAutoPosition(t);
   audio.currentTime=t;
   display(t,follow,true);
 }
 function stop(){
+  id('speedHint').textContent='';
   stopEvidence();
   dismissSeek();
   audio.pause();
-  if(auto)audio.currentTime=Math.min(cursor,600);
+  if(auto){
+    readingText.style.transform='';
+    autoPath=null;
+    audio.currentTime=cursor;
+  }
   auto=false;
   id('auto').setAttribute('aria-pressed',false);
   id('auto').textContent='自動送り';
 }
-function tick(now){
-  if(caseActive&&(auto||!audio.paused)&&pauseForPuzzle(auto?cursor:audio.currentTime)){
-    last=now;requestAnimationFrame(tick);return;
+// Keep a fractional word position. The audio timeline is only a way to
+// synchronise the highlight and resume narration from the same passage.
+let cursor=0, wordStarts=[], autoWord=0, autoPath=null, alignStart=0, alignOffset=0;
+const readingText=$('article'), wpmSelect=id('wpm');
+let autoSpeed, speedHintTimer;
+wpmSelect.onchange=()=>{
+  // Account for the previous pace up to the exact moment of the switch.
+  if(auto&&!document.hidden)advanceWords(performance.now());
+  autoSpeed=parseFloat(wpmSelect.value);
+  const hint=id('speedHint');
+  hint.textContent=auto?'毎分'+autoSpeed+'語で自動送り中':audio.paused?
+    '「自動送り」を押すと毎分'+autoSpeed+'語で進みます':
+    'WPMは自動送り用です。音声の速さは再生倍率で変更できます。';
+  clearTimeout(speedHintTimer);
+  speedHintTimer=setTimeout(()=>hint.textContent='',2600);
+};
+function setAutoPosition(t){
+  id('speedHint').textContent='';
+  autoSpeed=parseFloat(wpmSelect.value);
+  cursor=t;
+  const i=Math.max(0,rows.findLastIndex(r=>r[2]<=t));
+  const span=(rows[i+1]?.[2]??600)-rows[i][2];
+  autoWord=wordStarts[i]+(wordStarts[i+1]-wordStarts[i])*Math.max(0,t-rows[i][2])/span;
+  last=performance.now();
+  autoPath=null;
+}
+function advanceWords(now){
+  if(now<=last)return;
+  autoWord=Math.min(wordStarts.at(-1),autoWord+(now-last)*autoSpeed/60000);
+  last=now;
+  const i=Math.min(rows.length-1,wordStarts.findLastIndex(w=>w<=autoWord));
+  const fraction=(autoWord-wordStarts[i])/(wordStarts[i+1]-wordStarts[i]);
+  cursor=rows[i][2]+fraction*((rows[i+1]?.[2]??600)-rows[i][2]);
+}
+// Sample the document once per layout, not once per frame. A sentence may
+// share a line with its neighbours, or be separated from them by a whole card.
+function measureAutoPath(){
+  readingText.style.transform='';
+  const top=scrollY, points=[];
+  const limit=caseActive&&pendingPuzzle()?caseStops[casePart].index:nodes.length;
+  for(let i=0;i<limit;i++){
+    const box=nodes[i].getBoundingClientRect();
+    points.push(top+box.top+(rows[i][0]?0:box.height/2));
   }
-  if(auto){
-    const row=rows[active], end=rows[active+1]?.[2]??600;
-    const words=row[1].match(tokens).length;
-    const delta=Math.max(0,Math.min(250,now-last))/60000*parseFloat(id('wpm').value)*(end-row[2])/words;
-    // Keep fractional time independently of the range input's rounding.
-    cursor+=delta;
-    display(Math.min(cursor,600));
-    const a=nodes[active].getBoundingClientRect().top;
-    const next=nodes[active+1];
-    const b=(caseActive&&next&&!next.getClientRects().length?pendingPuzzle():next)?.getBoundingClientRect().top??a;
-    const fraction=(cursor-rows[active][2])/((rows[active+1]?.[2]??600)-rows[active][2]);
-    window.scrollBy(0,a+(b-a)*fraction-innerHeight*.29);
+  points.push(top+(limit<nodes.length?pendingPuzzle().getBoundingClientRect().top:nodes[limit-1].getBoundingClientRect().bottom));
+  const count=wordStarts[limit];
+  let path=new Float64Array(count+1);
+  for(let i=0;i<limit;i++){
+    const start=wordStarts[i], size=wordStarts[i+1]-start;
+    for(let j=0;j<size;j++)path[start+j]=points[i]+(points[i+1]-points[i])*j/size;
+  }
+  path[count]=points[limit];
+  // Two centred averages make a triangular window in word space. This
+  // smooths short headings and keeps moving even across shared lines.
+  const radius=Math.min(count,innerWidth<600?9:14);
+  for(let pass=0;pass<2;pass++){
+    const smooth=new Float64Array(count+1);
+    const slopeStart=(path[radius]-path[0])/radius;
+    const slopeEnd=(path[count]-path[count-radius])/radius;
+    const at=i=>i<0?path[0]+i*slopeStart:i>count?path[count]+(i-count)*slopeEnd:path[i];
+    let sum=0;
+    for(let i=-radius;i<=radius;i++)sum+=at(i);
+    for(let i=0;i<=count;i++){
+      smooth[i]=sum/(2*radius+1);
+      sum+=at(i+radius+1)-at(i-radius);
+    }
+    path=smooth;
+  }
+  return {path,max:Math.max(0,document.documentElement.scrollHeight-innerHeight)};
+}
+function followWords(now){
+  const realign=!autoPath;
+  if(realign)autoPath=measureAutoPath();
+  const {path,max}=autoPath;
+  const i=Math.min(Math.floor(autoWord),path.length-2);
+  const y=path[i]+(path[i+1]-path[i])*(autoWord-i);
+  const target=Math.max(0,Math.min(max,y-Math.max(innerHeight*.29,caseActive?145:90)));
+  if(realign){
+    alignOffset=scrollY-target;
+    alignStart=now;
+  }
+  // Ease into view on start or reflow. Changing WPM never restarts this.
+  const remaining=Math.max(0,1-(now-alignStart)/420);
+  const position=target+alignOffset*remaining**3;
+  window.scrollTo({top:position,behavior:'instant'});
+  // Native scrolling rounds to display pixels. Carry the remainder in
+  // the compositor so slow speeds still move between whole pixels.
+  readingText.style.transform='translate3d(0,'+(scrollY-position)+'px,0)';
+}
+function refreshAutoPath(){autoPath=null}
+const autoLayout=new ResizeObserver(refreshAutoPath);
+autoLayout.observe($('main'));
+autoLayout.observe(readingText);
+window.addEventListener('resize',refreshAutoPath);
+document.addEventListener('visibilitychange',()=>{last=performance.now()});
+function tick(now){
+  if(auto&&!document.hidden)advanceWords(now);
+  if(caseActive&&(auto||!audio.paused)&&pauseForPuzzle(auto?cursor:audio.currentTime)){
+    requestAnimationFrame(tick);return;
+  }
+  if(auto&&!document.hidden){
+    display(cursor);
+    followWords(now);
     if(cursor>=600){stop();markFinished()}
   }else if(!audio.paused)display(audio.currentTime,true);
-  last=now;
   requestAnimationFrame(tick);
 }
-let cursor=0;
 id('auto').onclick=()=>{
   stopEvidence();
   if(lesson?.travel)haltClips();
   if(auto){stop();return}
   if(caseActive)resumePastPuzzle();
   if(audio.currentTime>=599.99)seek(0);
-  audio.pause();auto=true;cursor=audio.currentTime;last=performance.now();
+  audio.pause();auto=true;setAutoPosition(audio.currentTime);
   id('auto').setAttribute('aria-pressed',true);
   id('auto').textContent='送り停止';
 };
